@@ -69,19 +69,24 @@ process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAM
     const why = {};
     const fin = { pipesOk: 0, pipesRefused: 0, sigOk: 0, sigRefused: 0, sentB: 0, rxB: 0, dropsAtSender: 0, closedMid: 0 };
     const flows = []; // {ws, bytes, rate, size, credit}
-    // --hub: host merging as PhoneRelay.js: each match's host opens /g/<hub>, its link ends join it, and all their batches
-    // leave as one hub frame ([i u8][len u32 LE][frame])… per shared BATCH window
+    // --hub: host merging as PhoneRelay.js: once the relay advises it ({"t":"paired","hub":1}: it is busy), a match's
+    // host opens /g/<hub>, its link ends join it, and all their batches leave as one hub frame ([i u8][len u32 LE]
+    // [frame])… per shared BATCH window
     const hubs = [];
     const openHub = (ip) => {
-        const id = pairId(), h = { id, ws: sock(`${relayUrl(id)}/g/${id}`, ip), open: false, n: 0, members: [], last: 0, waiting: [] };
-        h.ws.onopen = () => { h.open = true; for (const f of h.waiting) joinHub(h, f); h.waiting = []; };
-        h.ws.onerror = () => {};
-        h.ws.onclose = () => { h.open = false; for (const f of h.members) { f.hub = null; f.joining = false; } };
+        const id = pairId(), h = { id, ws: null, open: false, n: 0, members: [], last: 0, ends: [] };
+        h.start = () => {
+            if (h.ws) return;
+            h.ws = sock(`${relayUrl(id)}/g/${id}`, ip);
+            h.ws.onopen = () => { h.open = true; for (const f of h.ends) joinHub(h, f); h.ends = []; };
+            h.ws.onerror = () => {};
+            h.ws.onclose = () => { h.open = false; for (const f of h.members) { f.hub = null; f.joining = false; } };
+        };
         hubs.push(h);
         return h;
     };
     const joinHub = (h, f) => {
-        if (!h.open) { h.waiting.push(f); return; }
+        if (!h.open) { h.ends.push(f); return; }
         if (h.n >= 256 || f.ws.readyState !== 1) return;
         f.idx = h.n++; f.joining = true; h.members.push(f);
         f.ws.send(JSON.stringify({ t: 'join', g: h.id, i: f.idx }));
@@ -96,7 +101,11 @@ process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAM
             const f = { ws, rate: rate[0], size: Math.max(16, Math.round(rate[0] / rate[1])), mps: rate[1], credit: s === 'b' ? phase : Math.random(), live: false, pend: 0, pendAt: 0, lastFrame: 0 };
             ws.onmessage = (e) => {
                 if (typeof e.data === 'string') {
-                    if (e.data.includes('paired') && !f.live) { f.live = true; if (s === 'b' && hub) joinHub(hub, f); if (++paired === 2) { st.pipes++; fin.pipesOk++; done(); } }
+                    if (e.data.includes('paired') && !f.live) {
+                        f.live = true;
+                        if (s === 'b' && hub) { if (e.data.includes('"hub":1')) hub.start(); joinHub(hub, f); }
+                        if (++paired === 2) { st.pipes++; fin.pipesOk++; done(); }
+                    }
                     else if (e.data.includes('"joined"')) { f.joining = false; f.hub = hub; }
                     else if (e.data.includes('"nojoin"')) f.joining = false;
                     return;
