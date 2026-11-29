@@ -1,0 +1,56 @@
+# Distributed load: N runners (each its own public address) start together and run players.mjs for the same window.
+# Started by hand (workflow_dispatch; only people with write access can start it). Results are kept 1 day.
+name: load
+on:
+  workflow_dispatch:
+    inputs:
+      runners: { description: "runner machines (each its own address)", default: "20" }
+      players: { description: "simulated players per runner", default: "250" }
+      ramp: { description: "seconds to ramp up", default: "600" }
+      secs: { description: "seconds to hold after the ramp", default: "300" }
+      delay: { description: "seconds from dispatch to a common start (lets every runner boot)", default: "180" }
+      relay: { description: "relay URL(s), comma-separated", required: true }
+      signal: { description: "signalling URL", required: true }
+      batch: { description: "message batching window, ms", default: "33" }
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+      start: ${{ steps.p.outputs.start }}
+    steps:
+      - id: p
+        run: |
+          n=${{ inputs.runners }}
+          echo "shards=$(seq 0 $((n-1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+          echo "start=$(( $(date +%s) + ${{ inputs.delay }} ))" >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: wait for the common start
+        run: |
+          now=$(date +%s); start=${{ needs.plan.outputs.start }}
+          [ "$start" -gt "$now" ] && sleep $((start - now)) || echo "late by $((now - start)) s"
+      - name: players
+        run: |
+          node players.mjs --players ${{ inputs.players }} --secs ${{ inputs.secs }} --ramp ${{ inputs.ramp }} \
+            --workers 4 --batch ${{ inputs.batch }} --relay "${{ inputs.relay }}" --signal "${{ inputs.signal }}" \
+            > out.txt 2>&1 || true
+          grep -E '^(t=|SUMMARY)' out.txt > shard-${{ matrix.shard }}.txt || true
+          tail -3 out.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard-${{ matrix.shard }}.txt
+          retention-days: 1
