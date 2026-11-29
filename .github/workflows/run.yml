@@ -47,7 +47,7 @@ jobs:
           node players.mjs --players ${{ inputs.players }} --secs ${{ inputs.secs }} --ramp ${{ inputs.ramp }} \
             --workers 4 --batch ${{ inputs.batch }} --relay "${{ inputs.relay }}" --signal "${{ inputs.signal }}" \
             > out.txt 2>&1 || true
-          grep -E '^(t=|SUMMARY)' out.txt > shard-${{ matrix.shard }}.txt || true
+          { echo "START ${{ needs.plan.outputs.start }}"; grep -E '^(players |t=|SUMMARY)' out.txt; } > shard-${{ matrix.shard }}.txt || true
           tail -3 out.txt
       - uses: actions/upload-artifact@v4
         with:
