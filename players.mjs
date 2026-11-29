@@ -82,7 +82,7 @@ process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAM
                 st.rx += e.data.byteLength; fin.rxB += e.data.byteLength; st.msgs++; st.gm += new Uint16Array(e.data, 8, 1)[0] || 1;
                 if (Math.random() < 0.02) st.lat.push(performance.timeOrigin + performance.now() - new Float64Array(e.data, 0, 1)[0]);
             };
-            ws.onclose = (ev) => { if (f.live) { st.closed++; fin.closedMid++; f.live = false; if (paired === 2) st.pipes--; } else if (!failed) { failed = true; const k = `close ${ev.code} ${s}${f.opened ? ' after open' : ''}`; why[k] = (why[k] || 0) + 1; st.refused++; fin.pipesRefused++; done(); } };
+            ws.onclose = (ev) => { if (f.live) { st.closed++; fin.closedMid++; f.live = false; if (paired === 2) { paired = 3; st.pipes--; } if (Date.now() < end) { const k = `live close ${ev.code} ${s}${ev.reason ? ' ' + ev.reason : ''}`; why[k] = (why[k] || 0) + 1; } } else if (!failed) { failed = true; const k = `close ${ev.code} ${s}${f.opened ? ' after open' : ''}`; why[k] = (why[k] || 0) + 1; st.refused++; fin.pipesRefused++; done(); } };
             ws.onopen = () => { f.opened = true; };
             ws.onerror = () => {};
             return f;
