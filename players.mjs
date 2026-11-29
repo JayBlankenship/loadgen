@@ -7,7 +7,7 @@ import { fork } from 'node:child_process';
 const A = process.argv.slice(2);
 const arg = (k, d) => (A.includes('--' + k) ? A[A.indexOf('--' + k) + 1] : d);
 const PLAYERS = +arg('players', 1000), SECS = +arg('secs', 120), RAMP = +arg('ramp', 30), WORKERS = +arg('workers', 16);
-const RELAY = arg('relay'), SIGNAL = arg('signal'), SHARDS = +arg('shards', 0), BATCH = +arg('batch', 0); // --batch MS: PhoneRelay.js's batching (a quiet link sends at once, then messages wait out the window and leave as one frame) // --shards N: RELAY's port is the base, link id's first character picks base+shard (like the tunnel's path rules)
+const RELAY = arg('relay'), SIGNAL = arg('signal'), SHARDS = +arg('shards', 0), BATCH = +arg('batch', 0), HUB = A.includes('--hub'); // --batch MS: PhoneRelay.js's batching (a quiet link sends at once, then messages wait out the window and leave as one frame) // --shards N: RELAY's port is the base, link id's first character picks base+shard (like the tunnel's path rules)
 // [bytes/s, msgs/s] per direction of one pipe
 const GAMES = {
     ocean: { n: 8, up: [450, 10], down: [3500, 40], mesh: [400, 10] },
@@ -32,7 +32,7 @@ if (A[0] !== 'worker') {
     const kids = Array.from({ length: WORKERS }, (_, w) => {
         const mine = matches.filter((_, i) => i % WORKERS === w);
         const c = fork(new URL(import.meta.url).pathname, ['worker'], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
-        c.send({ matches: mine, ipBase, RELAY, SIGNAL, SECS, RAMP, GAMES, w, SHARDS, BATCH });
+        c.send({ matches: mine, ipBase, RELAY, SIGNAL, SECS, RAMP, GAMES, w, SHARDS, BATCH, HUB });
         ipBase += mine.reduce((a, m) => a + m.k, 0);
         c.on('message', (m) => {
             if (m.final) { finals.push(m.final); for (const [k, v] of Object.entries(m.why || {})) whyAll[k] = (whyAll[k] || 0) + v; return; }
@@ -59,7 +59,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rid = () => Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
 const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const pairId = () => Array.from(crypto.getRandomValues(new Uint8Array(18)), (x) => ALPHA[x & 63]).join(''); // as the games' PhoneRelay.js
-process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAMES, w, SHARDS, BATCH }) => {
+process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAMES, w, SHARDS, BATCH, HUB }) => {
     // --relay A,B: several tunnels to one relay; each link picks one from its pair id exactly as PhoneRelay.js's relayUrlFor()
     const RELAYS = RELAY.split(',');
     const relayUrl = (id) => { if (RELAYS.length > 1) return RELAYS[ALPHA.indexOf(id[0]) % RELAYS.length]; if (!SHARDS) return RELAY; const u = new URL(RELAY); u.port = String(+u.port + Math.floor(ALPHA.indexOf(id[0]) * SHARDS / 64)); return u.href.replace(/\/$/, ''); };
@@ -69,16 +69,38 @@ process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAM
     const why = {};
     const fin = { pipesOk: 0, pipesRefused: 0, sigOk: 0, sigRefused: 0, sentB: 0, rxB: 0, dropsAtSender: 0, closedMid: 0 };
     const flows = []; // {ws, bytes, rate, size, credit}
+    // --hub: host merging as PhoneRelay.js: each match's host opens /g/<hub>, its link ends join it, and all their batches
+    // leave as one hub frame ([i u8][len u32 LE][frame])… per shared BATCH window
+    const hubs = [];
+    const openHub = (ip) => {
+        const id = pairId(), h = { id, ws: sock(`${relayUrl(id)}/g/${id}`, ip), open: false, n: 0, members: [], last: 0, waiting: [] };
+        h.ws.onopen = () => { h.open = true; for (const f of h.waiting) joinHub(h, f); h.waiting = []; };
+        h.ws.onerror = () => {};
+        h.ws.onclose = () => { h.open = false; for (const f of h.members) { f.hub = null; f.joining = false; } };
+        hubs.push(h);
+        return h;
+    };
+    const joinHub = (h, f) => {
+        if (!h.open) { h.waiting.push(f); return; }
+        if (h.n >= 256 || f.ws.readyState !== 1) return;
+        f.idx = h.n++; f.joining = true; h.members.push(f);
+        f.ws.send(JSON.stringify({ t: 'join', g: h.id, i: f.idx }));
+    };
     // a fake client address only for the LAN test copies: Cloudflare refuses (403) a client that sends cf-connecting-ip,
     // and through the tunnel every player has this machine's address anyway (tunnel.sh raises the per-address limits)
     const sock = (url, ip) => (url.startsWith('wss:') ? new WebSocket(url) : new WebSocket(url, { headers: { 'cf-connecting-ip': ip } }));
-    const openPipe = (hostIp, guestIp, upRate, downRate) => new Promise((done) => {
+    const openPipe = (hostIp, guestIp, upRate, downRate, hub = null, phase = Math.random()) => new Promise((done) => {
         const id = pairId(); let paired = 0, failed = false;
         const ends = [[guestIp, 'a', upRate], [hostIp, 'b', downRate]].map(([ip, s, rate]) => {
             const ws = sock(`${relayUrl(id)}/r/${id}?s=${s}`, ip); ws.binaryType = 'arraybuffer';
-            const f = { ws, rate: rate[0], size: Math.max(16, Math.round(rate[0] / rate[1])), mps: rate[1], credit: Math.random(), live: false, pend: 0, pendAt: 0, lastFrame: 0 };
+            const f = { ws, rate: rate[0], size: Math.max(16, Math.round(rate[0] / rate[1])), mps: rate[1], credit: s === 'b' ? phase : Math.random(), live: false, pend: 0, pendAt: 0, lastFrame: 0 };
             ws.onmessage = (e) => {
-                if (typeof e.data === 'string') { if (e.data.includes('paired') && !f.live) { f.live = true; if (++paired === 2) { st.pipes++; fin.pipesOk++; done(); } } return; }
+                if (typeof e.data === 'string') {
+                    if (e.data.includes('paired') && !f.live) { f.live = true; if (s === 'b' && hub) joinHub(hub, f); if (++paired === 2) { st.pipes++; fin.pipesOk++; done(); } }
+                    else if (e.data.includes('"joined"')) { f.joining = false; f.hub = hub; }
+                    else if (e.data.includes('"nojoin"')) f.joining = false;
+                    return;
+                }
                 st.rx += e.data.byteLength; fin.rxB += e.data.byteLength; st.msgs++; st.gm += new Uint16Array(e.data, 8, 1)[0] || 1;
                 if (Math.random() < 0.02) st.lat.push(performance.timeOrigin + performance.now() - new Float64Array(e.data, 0, 1)[0]);
             };
@@ -108,17 +130,33 @@ process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAM
             f.credit += f.mps * TICK / 1000;
             while (f.credit >= 1) {
                 f.credit -= 1;
-                if (f.ws.bufferedAmount > 256 * 1024) { st.stalled++; fin.dropsAtSender++; continue; }
-                if (!BATCH) { f.ws.send(frameOf(1, now, f.size)); fin.sentB += f.size; continue; }
+                if ((f.hub ? f.hub.ws : f.ws).bufferedAmount > 256 * 1024) { st.stalled++; fin.dropsAtSender++; continue; }
+                if (!BATCH && !f.hub && !f.joining) { f.ws.send(frameOf(1, now, f.size)); fin.sentB += f.size; continue; }
                 if (!f.pend) f.pendAt = now;
                 f.pend++;
             }
             // as PhoneRelay.js: a quiet link sends at once; inside a window messages wait and leave as one frame (4 bytes a message more)
+            if (f.hub || f.joining) continue; // sent with its hub (or waiting for the join answer, as PhoneRelay.js)
             if (BATCH && f.pend && now - f.lastFrame >= BATCH) {
                 const bytes = f.pend === 1 ? f.size : 1 + f.pend * (4 + f.size);
                 f.ws.send(frameOf(f.pend, f.pendAt, bytes)); fin.sentB += Math.max(16, bytes);
                 f.pend = 0; f.lastFrame = now;
             }
+        }
+        for (const h of hubs) {
+            if (!h.open || now - h.last < (BATCH || 0)) continue;
+            const recs = [];
+            for (const f of h.members) {
+                if (!f.hub || !f.live || !f.pend) continue;
+                const bytes = f.pend === 1 ? f.size : 1 + f.pend * (4 + f.size);
+                recs.push([f.idx, frameOf(f.pend, f.pendAt, bytes)]);
+                f.pend = 0;
+            }
+            if (!recs.length) continue;
+            let n = 0; for (const [, b] of recs) n += 5 + b.byteLength;
+            const out = new Uint8Array(n), dv = new DataView(out.buffer); let o = 0;
+            for (const [i, b] of recs) { out[o] = i; dv.setUint32(o + 1, b.byteLength, true); out.set(new Uint8Array(b), o + 5); o += 5 + b.byteLength; }
+            h.ws.send(out); fin.sentB += n - 5 * recs.length; h.last = now;
         }
     }, TICK);
     const reporter = setInterval(() => {
@@ -129,7 +167,9 @@ process.once('message', async ({ matches, ipBase, RELAY, SIGNAL, SECS, RAMP, GAM
     for (const m of matches) {
         const G = GAMES[m.g]; const ips = Array.from({ length: m.k }, ipOf);
         ips.forEach(openSignal);
-        for (let i = 1; i < m.k; i++) openPipe(ips[0], ips[i], G.up, G.down);
+        const hub = HUB && m.k > 2 ? openHub(ips[0]) : null; // a host with 2+ guests merges (PhoneRelay.js: 2+ links)
+        const phase = Math.random(); // the host sends to all its guests in the same game tick
+        for (let i = 1; i < m.k; i++) openPipe(ips[0], ips[i], G.up, G.down, hub, phase);
         if (G.mesh) { let c = 0; for (let i = 1; i < m.k; i++) for (let j = i + 1; j < m.k; j++) if (c++ < (m.k - 1) * 4) openPipe(ips[i], ips[j], G.mesh, G.mesh); }
         await sleep(gap);
     }

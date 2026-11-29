@@ -12,6 +12,7 @@ on:
       relay: { description: "relay URL(s), comma-separated", required: true }
       signal: { description: "signalling URL", required: true }
       batch: { description: "message batching window, ms", default: "33" }
+      hub: { description: "1 = hosts merge their links' frames (relay /g/ hubs)", default: "0" }
 permissions:
   contents: read
 jobs:
@@ -45,7 +46,7 @@ jobs:
       - name: players
         run: |
           node players.mjs --players ${{ inputs.players }} --secs ${{ inputs.secs }} --ramp ${{ inputs.ramp }} \
-            --workers 4 --batch ${{ inputs.batch }} --relay "${{ inputs.relay }}" --signal "${{ inputs.signal }}" \
+            --workers 4 --batch ${{ inputs.batch }} ${{ inputs.hub == '1' && '--hub' || '' }} --relay "${{ inputs.relay }}" --signal "${{ inputs.signal }}" \
             > out.txt 2>&1 || true
           { echo "START ${{ needs.plan.outputs.start }}"; grep -E '^(players |t=|SUMMARY|WHY)' out.txt; } > shard-${{ matrix.shard }}.txt || true
           tail -3 out.txt
